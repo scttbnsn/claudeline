@@ -97,6 +97,6 @@ render_lines "Claude Sonnet 4" 1000000 "$tmpdir/json-detected.txt"
 json_detected_first_line=$(sed -n '1p' "$tmpdir/json-detected.txt")
 json_detected_second_line=$(sed -n '2p' "$tmpdir/json-detected.txt")
 assert_eq '✨ ░░░░░░░░░░  ·  demo/main*↑2  ·  Claude Sonnet 4' "$json_detected_first_line" "statusline should honor a 1M context window directly from JSON input"
-assert_eq '     1K/1.00M  ·  ⏱️ 5m' "$json_detected_second_line" "statusline should honor a 1M context window directly from JSON input"
+assert_eq '      1K/400K  ·  ⏱️ 5m' "$json_detected_second_line" "statusline should read a 1M context window from JSON input and show the 400K auto-compact default"
 
 printf 'ok\n'

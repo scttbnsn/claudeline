@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- The context count showed `X/1M` on 1M models even though Claude Code auto-compacts near 400K. The status line now follows Claude Code's resolution: the `CLAUDE_CODE_AUTO_COMPACT_WINDOW` env var, then `modelSettings.<model-id>.autoCompactWindow`, then the top-level `autoCompactWindow`, and `auto` (or nothing set) means 400K on models with a native 1M window and the full window elsewhere. Values accept `k`/`M` suffixes like `400k` and `1M`
+
 ## [2.2.2] - 2026-11-27
 
 ### Removed

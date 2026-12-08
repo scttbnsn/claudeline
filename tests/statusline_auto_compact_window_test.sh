@@ -42,10 +42,14 @@ reset_settings() {
 # auto-compact window cap this script resolved for itself.
 payload_project_dir="$project_dir"
 
+payload_model_id="claude-opus-5-5"
+payload_window_size=1000000
+
 build_payload() {
-    jq -n --arg project_dir "$payload_project_dir" '
+    jq -n --arg project_dir "$payload_project_dir" --arg model_id "$payload_model_id" \
+        --argjson window_size "$payload_window_size" '
         {
-          model: {display_name: "Opus 5"},
+          model: {id: $model_id, display_name: "Opus 5"},
           workspace: {current_dir: $project_dir, project_dir: $project_dir},
           cost: {total_duration_ms: 0, total_cost_usd: 0},
           context_window: {
@@ -57,7 +61,7 @@ build_payload() {
               cache_creation_input_tokens: 0,
               cache_read_input_tokens: 0
             },
-            context_window_size: 1000000,
+            context_window_size: $window_size,
             used_percentage: 10
           },
           rate_limits: {
@@ -95,8 +99,12 @@ assert_clean_window() {
 }
 
 reset_settings
-assert_eq '100K/1.00M' "$(render_window)" \
-    "with nothing configured the bar measures against the physical window"
+assert_eq '100K/400K' "$(render_window)" \
+    "with nothing configured a 1M model gets the 400K auto default"
+payload_window_size=200000
+assert_eq '100K/200K' "$(render_window)" \
+    "with nothing configured a 200K model uses its physical window"
+payload_window_size=1000000
 
 # The autoCompactWindow settings key is what /config writes; it must cap the
 # window exactly like the env var does.
@@ -143,8 +151,8 @@ write_settings "$project_dir/.claude/settings.local.json" '{"autoCompactWindow":
 assert_clean_window '100K/100K' \
     "a padded settings window below the floor clamps in base 10"
 write_settings "$project_dir/.claude/settings.local.json" '{"autoCompactWindow":"000000"}'
-assert_clean_window '100K/1.00M' \
-    "an all-zero settings window is rejected"
+assert_clean_window '100K/400K' \
+    "an all-zero settings window is rejected and the auto default applies"
 
 # Claude Code clamps a configured window into [100000, 1000000].
 assert_eq '100K/100K' "$(render_window CLAUDE_CODE_AUTO_COMPACT_WINDOW=25000)" \
@@ -152,7 +160,11 @@ assert_eq '100K/100K' "$(render_window CLAUDE_CODE_AUTO_COMPACT_WINDOW=25000)" \
 
 write_settings "$project_dir/.claude/settings.local.json" '{"autoCompactWindow": 2000000}'
 assert_eq '100K/1.00M' "$(render_window)" \
-    "a configured window above the physical window leaves it uncapped"
+    "a configured window above 1M clamps to 1M and leaves the physical window uncapped"
+payload_window_size=500000
+assert_eq '100K/500K' "$(render_window)" \
+    "a configured window above the physical window is capped by it"
+payload_window_size=1000000
 
 # The settings window only applies while auto-compact is on; the env var applies
 # either way, matching Claude Code.
@@ -171,8 +183,8 @@ assert_eq '100K/1.00M' "$(render_window DISABLE_COMPACT=true)" \
 
 # A malformed settings file must not take the status line down with it.
 write_settings "$project_dir/.claude/settings.json" 'not json at all'
-assert_eq '100K/1.00M' "$(render_window)" \
-    "a malformed settings file degrades to the physical window"
+assert_eq '100K/400K' "$(render_window)" \
+    "a malformed settings file degrades to the auto default"
 
 # With no project_dir in the payload there is no project settings root to read,
 # so only the user scope applies.
@@ -182,5 +194,65 @@ write_settings "$project_dir/.claude/settings.local.json" '{"autoCompactWindow":
 payload_project_dir=""
 assert_eq '100K/600K' "$(render_window)" \
     "an absent project dir falls back to the user settings scope alone"
+
+# Per-model settings. The key matches the payload model id.
+payload_project_dir="$project_dir"
+reset_settings
+write_settings "$config_dir/settings.json" '{"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": "auto"}}}'
+assert_clean_window '100K/400K' "per-model auto on a 1M model is 400K"
+payload_window_size=200000
+assert_clean_window '100K/200K' "per-model auto on a 200K model is the physical window"
+payload_window_size=1000000
+
+write_settings "$config_dir/settings.json" \
+    '{"autoCompactWindow": 300000, "modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 600000}}}'
+assert_clean_window '100K/600K' "per-model numeric beats top-level in the same file"
+
+write_settings "$config_dir/settings.json" \
+    '{"autoCompactWindow": 300000, "modelSettings": {"claude-opus-5-5": {"autoCompactWindow": "auto"}}}'
+assert_clean_window '100K/400K' "per-model auto beats a numeric top-level in the same file"
+
+write_settings "$config_dir/settings.json" \
+    '{"autoCompactWindow": 300000, "modelSettings": {"claude-sonnet-5-5": {"autoCompactWindow": 600000}}}'
+assert_clean_window '100K/300K' "another model's setting does not apply"
+
+write_settings "$config_dir/settings.json" '{"autoCompactWindow": 300000}'
+assert_clean_window '100K/300K' "top-level only applies"
+
+write_settings "$config_dir/settings.json" '{"autoCompactWindow": "auto"}'
+assert_clean_window '100K/400K' "top-level auto on a 1M model is 400K"
+
+write_settings "$config_dir/settings.json" '{"modelSettings": {"Claude-Opus-5-5[1m]": {"autoCompactWindow": 250000}}}'
+assert_clean_window '100K/250K' "model key matching ignores case and a [1m] suffix"
+payload_model_id="claude-opus-5-5[1m]"
+write_settings "$config_dir/settings.json" '{"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 250000}}}'
+assert_clean_window '100K/250K' "a [1m] suffix on the payload model id still matches"
+payload_model_id="claude-opus-5-5"
+
+# Across files the later scope wins, per-model or not.
+write_settings "$config_dir/settings.json" '{"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 250000}}}'
+write_settings "$project_dir/.claude/settings.json" '{"autoCompactWindow": 350000}'
+assert_clean_window '100K/350K' "a later file's top-level beats an earlier file's per-model value"
+reset_settings
+
+# String values with k/M suffixes, in settings and in the env var.
+write_settings "$config_dir/settings.json" '{"autoCompactWindow": "400k"}'
+assert_clean_window '100K/400K' "a 400k string setting parses"
+write_settings "$config_dir/settings.json" '{"autoCompactWindow": "500K"}'
+assert_clean_window '100K/500K' "a 500K string setting parses"
+write_settings "$config_dir/settings.json" '{"autoCompactWindow": "1m"}'
+assert_clean_window '100K/1.00M' "a 1m string setting parses"
+reset_settings
+assert_clean_window '100K/400K' "a 400k env var parses" CLAUDE_CODE_AUTO_COMPACT_WINDOW=400k
+assert_clean_window '100K/1.00M' "a 1M env var parses" CLAUDE_CODE_AUTO_COMPACT_WINDOW=1M
+
+# The env var beats per-model settings.
+write_settings "$config_dir/settings.json" '{"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 250000}}}'
+assert_clean_window '100K/350K' "the env var beats per-model settings" CLAUDE_CODE_AUTO_COMPACT_WINDOW=350k
+
+# Disabled leaves the physical window, per-model or auto.
+assert_clean_window '100K/1.00M' "disabled ignores a per-model window" DISABLE_AUTO_COMPACT=1
+write_settings "$config_dir/settings.json" '{"autoCompactEnabled": false}'
+assert_clean_window '100K/1.00M' "autoCompactEnabled:false leaves the physical window over the auto default"
 
 printf 'ok\n'

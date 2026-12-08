@@ -228,11 +228,18 @@ round_decimal_to_int_or_default() {
 # Claude Code caps the usable context at an auto-compact window that can be
 # smaller than the model's physical window, and resolves it from, in order: the
 # CLAUDE_CODE_AUTO_COMPACT_WINDOW env var, then the `autoCompactWindow` settings
-# key (what `/config` → "Auto-compact window size" writes), then server/model
-# defaults the status line cannot observe. Whatever it resolves is clamped to
-# [100k, 1M] and then capped by the physical window.
+# key (what `/config` → "Auto-compact window size" writes), where
+# `modelSettings.<model-id>.autoCompactWindow` beats the top-level key within one
+# file. The value "auto", or nothing set anywhere, means the built-in default
+# below. Whatever it resolves is clamped to [100k, 1M] and then capped by the
+# physical window.
 AUTO_COMPACT_WINDOW_MIN=100000
 AUTO_COMPACT_WINDOW_MAX=1000000
+# Claude Code 2.1.334 changelog: auto-compact's per-model auto setting lands "near
+# 400K on most current 1M models". Models with a smaller native window auto-compact
+# against the physical window.
+AUTO_COMPACT_AUTO_WINDOW=400000
+AUTO_COMPACT_NATIVE_1M_WINDOW=1000000
 
 is_truthy_flag() {
     case "${1:-}" in
@@ -266,19 +273,38 @@ claude_settings_files() {
 }
 
 # Pull autoCompactWindow / autoCompactEnabled out of the whole settings chain in
-# one jq call. Keys are picked with `has` rather than `//` so a literal `false`
-# is not mistaken for "unset", and an unreadable or malformed file leaves both
-# values empty instead of aborting the status line.
+# one jq call. Within a file `modelSettings.<model-id>.autoCompactWindow` beats the
+# top-level key; across files the last one that defines a value wins. The model key
+# matches case-insensitively and ignores a `[1m]` suffix on either side. Keys are
+# picked with `has` rather than `//` so a literal `false` is not mistaken for
+# "unset", and an unreadable or malformed file leaves both values empty instead of
+# aborting the status line.
 read_auto_compact_settings() {
+    local model_id=${1:-}
+
     AUTO_COMPACT_WINDOW_SETTING=""
     AUTO_COMPACT_ENABLED_SETTING=""
     [ "${#CLAUDE_SETTINGS_FILES[@]}" -gt 0 ] || return 0
 
     local fields
-    if ! fields=$(jq -n -r '
+    if ! fields=$(jq -n -r --arg model "$model_id" '
             [inputs] as $all
             | def pick($k): [$all[] | select(type == "object" and has($k)) | .[$k]] | last;
-              (pick("autoCompactWindow") | if . == null then "" else tostring end) as $window
+              def norm: ascii_downcase | sub("\\[1m\\]$"; "");
+              def file_window:
+                . as $f
+                | (if $model == "" or (($f.modelSettings? // null) | type) != "object" then null
+                   else [$f.modelSettings | to_entries[]
+                         | select((.key | norm) == ($model | norm)
+                                  and (.value | type) == "object"
+                                  and (.value | has("autoCompactWindow"))
+                                  and .value.autoCompactWindow != null)
+                         | .value.autoCompactWindow] | last end) as $m
+                | if $m != null then $m
+                  elif has("autoCompactWindow") then .autoCompactWindow
+                  else null end;
+              ([$all[] | select(type == "object") | file_window | select(. != null)] | last
+               | if . == null then "" else tostring end) as $window
             | (pick("autoCompactEnabled") | if . == null then "" else tostring end) as $enabled
             | $window + "\u001f" + $enabled' \
             "${CLAUDE_SETTINGS_FILES[@]}" 2>>"$STATUSLINE_DEBUG_LOG"); then
@@ -299,36 +325,76 @@ auto_compact_disabled() {
     [ "${AUTO_COMPACT_ENABLED_SETTING:-}" = "false" ]
 }
 
-# Sets REPLY to the configured auto-compact window, or "" when nothing this
-# script can see configures one.
+# Parses an auto-compact window value: a positive integer with an optional k/M
+# suffix ("400000", "400k", "1M"). Sets REPLY to the size in tokens, "auto" for the
+# literal auto value, or "" when it is not a usable value. Leading zeros keep their
+# base-10 meaning and an all-zero value is rejected.
+parse_auto_compact_value() {
+    local raw=${1:-}
+    local digits unit
+
+    REPLY=""
+    raw=${raw//[[:space:]]/}
+    case "$raw" in
+        [Aa][Uu][Tt][Oo]) REPLY=auto; return 0 ;;
+    esac
+    [[ "$raw" =~ ^([0-9]+)([kKmM]?)$ ]] || return 0
+    digits=${BASH_REMATCH[1]}
+    unit=${BASH_REMATCH[2]}
+    while [ "${digits#0}" != "$digits" ]; do
+        digits=${digits#0}
+    done
+    [ -n "$digits" ] || return 0
+    # Anything past 7 digits is beyond the ceiling before any multiplier applies.
+    [ "${#digits}" -le 7 ] || digits=9999999
+    case "$unit" in
+        [kK]) digits=$((digits * 1000)) ;;
+        [mM]) digits=$((digits * 1000000)) ;;
+    esac
+    [ "$digits" -ge "$AUTO_COMPACT_WINDOW_MIN" ] || digits=$AUTO_COMPACT_WINDOW_MIN
+    [ "$digits" -le "$AUTO_COMPACT_WINDOW_MAX" ] || digits=$AUTO_COMPACT_WINDOW_MAX
+    REPLY=$digits
+}
+
+# Sets REPLY to the auto-compact window Claude Code applies, or "" when it
+# compacts against the physical window. The env var wins, then settings; "auto" or
+# nothing set means AUTO_COMPACT_AUTO_WINDOW on a native-1M model, and the physical
+# window elsewhere. A disabled auto-compact leaves the physical window.
 resolve_auto_compact_window() {
     local project_dir=$1
+    local physical_window=${2:-0}
+    local model_id=${3:-}
     local configured=""
 
     if [ -n "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-}" ]; then
         # Claude Code reads the env var first and only falls through to settings
         # when it does not parse as a positive number.
-        configured=$CLAUDE_CODE_AUTO_COMPACT_WINDOW
-        normalize_positive_int_var configured "" "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+        parse_auto_compact_value "$CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+        if [ -z "$REPLY" ]; then
+            debug_log "Invalid CLAUDE_CODE_AUTO_COMPACT_WINDOW value '$CLAUDE_CODE_AUTO_COMPACT_WINDOW'; ignoring it"
+        elif [ "$REPLY" != auto ]; then
+            configured=$REPLY
+        fi
     fi
 
     if [ -z "$configured" ]; then
         claude_settings_files "$project_dir"
-        read_auto_compact_settings
+        read_auto_compact_settings "$model_id"
         if auto_compact_disabled; then
             debug_log "Auto-compact is disabled; ignoring the autoCompactWindow setting"
-        elif [ -n "$AUTO_COMPACT_WINDOW_SETTING" ]; then
-            configured=$AUTO_COMPACT_WINDOW_SETTING
-            normalize_positive_int_var configured "" "autoCompactWindow setting"
+            REPLY=""
+            return 0
+        fi
+        parse_auto_compact_value "$AUTO_COMPACT_WINDOW_SETTING"
+        if [ -n "$REPLY" ] && [ "$REPLY" != auto ]; then
+            configured=$REPLY
+        elif [ -n "$AUTO_COMPACT_WINDOW_SETTING" ] && [ -z "$REPLY" ]; then
+            debug_log "Invalid autoCompactWindow setting '$AUTO_COMPACT_WINDOW_SETTING'; using the auto default"
         fi
     fi
 
-    if [ -n "$configured" ]; then
-        case ${#configured} in
-            [1-5]) configured=$AUTO_COMPACT_WINDOW_MIN ;;
-            6) ;;
-            *) configured=$AUTO_COMPACT_WINDOW_MAX ;;
-        esac
+    if [ -z "$configured" ] && [ "$physical_window" -ge "$AUTO_COMPACT_NATIVE_1M_WINDOW" ] 2>/dev/null; then
+        configured=$AUTO_COMPACT_AUTO_WINDOW
     fi
     REPLY=$configured
 }
@@ -453,10 +519,11 @@ if ! INPUT_FIELDS=$(printf '%s\n' "$input" | jq -r '[
         (.rate_limits.spend_limit.period // "_"),
         (.prompt_cache.warm // false),
         (.prompt_cache.expires_at // "_"),
-        (.prompt_cache.caching_observed // false)
+        (.prompt_cache.caching_observed // false),
+        (.model.id // "")
     ] | map(tostring) | map(gsub("[[:cntrl:]]";"")) | join("\u001f")' 2>>"$STATUSLINE_DEBUG_LOG"); then
     debug_log "Failed to parse statusline input; using defaults"
-    INPUT_FIELDS=$'Claude\x1f\x1f0\x1f0\x1f200000\x1f_\x1f_\x1f_\x1f_\x1f0\x1f0\x1f0\x1f0\x1f_\x1ffalse\x1f_\x1f\x1f\x1f_\x1f_\x1f_\x1f_\x1f_\x1ffalse\x1f_\x1ffalse'
+    INPUT_FIELDS=$'Claude\x1f\x1f0\x1f0\x1f200000\x1f_\x1f_\x1f_\x1f_\x1f0\x1f0\x1f0\x1f0\x1f_\x1ffalse\x1f_\x1f\x1f\x1f_\x1f_\x1f_\x1f_\x1f_\x1ffalse\x1f_\x1ffalse\x1f'
 fi
 
 # Use the ASCII unit separator (0x1f) as the field delimiter, not a tab: `read`
@@ -470,7 +537,7 @@ IFS=$'\x1f' read -r MODEL CURRENT_DIR DURATION_MS CURRENT_TOKENS CONTEXT_WINDOW_
     CURRENT_INPUT_TOKENS CURRENT_OUTPUT_TOKENS CURRENT_CACHE_WRITE_TOKENS CURRENT_CACHE_READ_TOKENS \
     EFFORT_LEVEL THINKING_ENABLED CTX_USED_PCT PROJECT_DIR CC_VERSION \
     SPEND_PCT SPEND_RESETS SPEND_USED_USD SPEND_LIMIT_USD SPEND_PERIOD \
-    CACHE_WARM CACHE_EXPIRES_AT CACHE_OBSERVED <<< "$INPUT_FIELDS"
+    CACHE_WARM CACHE_EXPIRES_AT CACHE_OBSERVED MODEL_ID <<< "$INPUT_FIELDS"
 
 [ "$EFFORT_LEVEL" = "_" ] && EFFORT_LEVEL=""
 
@@ -599,24 +666,24 @@ CONTEXT_WINDOW_SIZE=${CONTEXT_WINDOW_SIZE:-200000}
 # the literal string "0", so a zero would otherwise survive to divide-by-zero
 # below.
 [ "${CONTEXT_WINDOW_SIZE:-0}" -gt 0 ] 2>/dev/null || CONTEXT_WINDOW_SIZE=200000
-# Honor the user-configured auto-compact window cap, from either the
-# CLAUDE_CODE_AUTO_COMPACT_WINDOW env var or the `autoCompactWindow` settings key.
-# Claude Code caps whatever it resolves at the physical window, so anything at or
-# above the physical window leaves the effective window alone.
+# Honor the auto-compact window Claude Code resolves: the CLAUDE_CODE_AUTO_COMPACT_WINDOW
+# env var, the `autoCompactWindow` settings key (per-model or top-level), or the
+# built-in auto default (~400K on 1M models). Claude Code caps whatever it resolves
+# at the physical window, so anything at or above the physical window leaves the
+# effective window alone.
 EFFECTIVE_WINDOW=$CONTEXT_WINDOW_SIZE
-resolve_auto_compact_window "$PROJECT_DIR"
+resolve_auto_compact_window "$PROJECT_DIR" "$CONTEXT_WINDOW_SIZE" "$MODEL_ID"
 if [ -n "$REPLY" ] && [ "$REPLY" -lt "$CONTEXT_WINDOW_SIZE" ]; then
     EFFECTIVE_WINDOW=$REPLY
 fi
-# The payload's used_percentage is Claude Code's own accounting, but it is
-# measured against the physical context_window_size. Prefer it for the bar UNLESS
-# the effective window is capped below the physical window by the auto-compact
-# window: there the payload percentage is relative to
-# the full window while the token count under the bar is shown against the capped
-# window, so the two disagree and the bar under-fills. In that case — and when the
-# payload gives no percentage at all — derive the percentage from the same
-# CURRENT_TOKENS/EFFECTIVE_WINDOW pair the token count uses, so the bar always
-# tracks the number shown. Guard against a zero denominator either way.
+# The payload's used_percentage is Claude Code's own accounting. Builds from 2.1.336
+# measure it against the auto-compact window, but older builds and a window this
+# script resolves differently (an env override, a stale settings read) would leave it
+# relative to another denominator than the count under the bar. So when the effective
+# window is capped below the physical window, derive the percentage from the same
+# CURRENT_TOKENS/EFFECTIVE_WINDOW pair the count uses and the bar always tracks the
+# number shown. Otherwise prefer the payload percentage, and derive it when the
+# payload gives none. Guard against a zero denominator either way.
 if ! is_sentinel_value "$CTX_USED_PCT" \
     && [ "$EFFECTIVE_WINDOW" -ge "$CONTEXT_WINDOW_SIZE" ] 2>>"$STATUSLINE_DEBUG_LOG"; then
     round_decimal_to_int_or_default "$CTX_USED_PCT" 0 "context used percentage"

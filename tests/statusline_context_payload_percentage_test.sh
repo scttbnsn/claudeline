@@ -99,10 +99,24 @@ assert_eq '🌱 ██░░░░░░░░' "$(sed -n '1p' <<< "$capped")" \
 assert_eq '   90.8K/400K' "$(sed -n '2p' <<< "$capped")" \
     "capped effective window shows the count against the cap"
 
-# The same payload with no cap keeps honoring the payload percentage (9% of 1M -> empty bar).
-uncapped=$(render_context 9 90840 1000000 uncapped-window)
+# A window at the physical size (here the 1M ceiling) is no cap, so the payload
+# percentage (9% of 1M -> empty bar) still drives the bar.
+uncapped=$(render_context_capped 9 90840 1000000 1000000 uncapped-window)
 assert_eq '✨ ░░░░░░░░░░' "$(sed -n '1p' <<< "$uncapped")" \
     "uncapped window still honors the payload used_percentage"
+
+# With nothing configured a 1M model compacts at the 400K auto default, so the bar
+# tracks the token count against it: 90840/400000 = 22% -> two filled cells.
+auto_default=$(render_context 9 90840 1000000 auto-default-window)
+assert_eq '🌱 ██░░░░░░░░' "$(sed -n '1p' <<< "$auto_default")" \
+    "the 1M auto default fills the bar against 400K"
+assert_eq '   90.8K/400K' "$(sed -n '2p' <<< "$auto_default")" \
+    "the 1M auto default shows the count against 400K"
+
+# A 200K model has no auto cap and keeps the payload percentage.
+small_default=$(render_context 9 90840 200000 auto-default-small)
+assert_eq '✨ ░░░░░░░░░░' "$(sed -n '1p' <<< "$small_default")" \
+    "a 200K model with nothing configured keeps the payload percentage"
 
 zero_window=$(render_context _ 50000 0 zero-window)
 assert_eq '🌱 ██░░░░░░░░' "$(sed -n '1p' <<< "$zero_window")" \
